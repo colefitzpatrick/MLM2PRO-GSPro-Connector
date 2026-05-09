@@ -74,6 +74,13 @@ class PuttingForm(QWidget, Ui_PuttingForm):
         self.webcam_putting_width_edit.setPlainText(str(self.settings.webcam['width']))
         self.webcam_putting_focus_combo.setCurrentText(self.settings.webcam['window_putting_focus'])
         self.webcam_not_putting_state_combo.setCurrentText(self.settings.webcam['window_not_putting_state'])
+        # LagKing — boolean checkbox stored as `gspro_distance_scale` in JSON
+        # (1.0 = raw launch speed; <1.0 = match real-world stimp). The
+        # checkbox abstracts the scalar away from the user.
+        match_real_world = float(
+            self.settings.lagking.get('gspro_distance_scale', 1.0)
+        ) < 0.999
+        self.lagking_match_real_world_check.setChecked(match_real_world)
 
     def __save(self):
         if self.__valid():
@@ -89,6 +96,12 @@ class PuttingForm(QWidget, Ui_PuttingForm):
             self.settings.exputt['auto_start'] = self.exputt_camera_auto_start_combo.currentText()
             self.settings.webcam['window_putting_focus'] = self.webcam_putting_focus_combo.currentText()
             self.settings.webcam['window_not_putting_state'] = self.webcam_not_putting_state_combo.currentText()
+            # LagKing match-real-world-stimp checkbox → distance scale.
+            # 0.69 brings GSPro's ~1.45x over-roll back into line with real
+            # stimpmeter physics. v_send = v_launch * scale^(1/1.5).
+            self.settings.lagking['gspro_distance_scale'] = (
+                0.69 if self.lagking_match_real_world_check.isChecked() else 1.0
+            )
             self.settings.save()
             self.saved.emit()
             msg = ''

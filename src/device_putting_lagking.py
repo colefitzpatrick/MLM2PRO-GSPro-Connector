@@ -14,7 +14,9 @@ class DevicePuttingLagKing(DevicePuttingBase):
 
     def __init__(self, main_window):
         DevicePuttingBase.__init__(self, main_window)
-        self.device_worker = WorkerDeviceLagKing()
+        self.device_worker = WorkerDeviceLagKing(
+            putting_settings=self.main_window.putting_settings,
+        )
         self.setup()
 
     # Putting-system-label colors. Red = not connected (default for

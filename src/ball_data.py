@@ -169,7 +169,7 @@ class BallData:
         if has_lagking_putt:
             ball_data = {
                 "Speed": self.speed,
-                "HLA": self.hla
+                "HLA": self.hla,
             }
         else:
             ball_data = {

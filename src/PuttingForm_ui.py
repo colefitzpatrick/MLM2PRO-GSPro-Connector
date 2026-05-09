@@ -3,7 +3,7 @@
 ################################################################################
 ## Form generated from reading UI file 'PuttingForm.ui'
 ##
-## Created by: Qt User Interface Compiler version 6.6.3
+## Created by: Qt User Interface Compiler version 6.7.3
 ##
 ## WARNING! All changes made in this file will be lost when recompiling UI file!
 ################################################################################
@@ -15,9 +15,10 @@ from PySide6.QtGui import (QBrush, QColor, QConicalGradient, QCursor,
     QFont, QFontDatabase, QGradient, QIcon,
     QImage, QKeySequence, QLinearGradient, QPainter,
     QPalette, QPixmap, QRadialGradient, QTransform)
-from PySide6.QtWidgets import (QApplication, QComboBox, QGroupBox, QHBoxLayout,
-    QLabel, QLayout, QPlainTextEdit, QPushButton,
-    QSizePolicy, QSpacerItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QGroupBox,
+    QHBoxLayout, QLabel, QLayout, QPlainTextEdit,
+    QPushButton, QSizePolicy, QSpacerItem, QVBoxLayout,
+    QWidget)
 
 class Ui_PuttingForm(object):
     def setupUi(self, PuttingForm):
@@ -273,6 +274,19 @@ class Ui_PuttingForm(object):
 
         self.verticalLayout.addWidget(self.groupBox_2)
 
+        self.lagking_group = QGroupBox(PuttingForm)
+        self.lagking_group.setObjectName(u"lagking_group")
+        self.verticalLayout_lagking = QVBoxLayout(self.lagking_group)
+        self.verticalLayout_lagking.setObjectName(u"verticalLayout_lagking")
+        self.lagking_match_real_world_check = QCheckBox(self.lagking_group)
+        self.lagking_match_real_world_check.setObjectName(u"lagking_match_real_world_check")
+        self.lagking_match_real_world_check.setChecked(True)
+
+        self.verticalLayout_lagking.addWidget(self.lagking_match_real_world_check)
+
+
+        self.verticalLayout.addWidget(self.lagking_group)
+
 
         self.verticalLayout_8.addLayout(self.verticalLayout)
 
@@ -382,6 +396,11 @@ class Ui_PuttingForm(object):
         self.webcam_not_putting_state_combo.setItemText(0, QCoreApplication.translate("PuttingForm", u"None", None))
         self.webcam_not_putting_state_combo.setItemText(1, QCoreApplication.translate("PuttingForm", u"New Item", None))
 
+        self.lagking_group.setTitle(QCoreApplication.translate("PuttingForm", u"LagKing Settings", None))
+        self.lagking_match_real_world_check.setText(QCoreApplication.translate("PuttingForm", u"Match real-world stimp", None))
+#if QT_CONFIG(tooltip)
+        self.lagking_match_real_world_check.setToolTip(QCoreApplication.translate("PuttingForm", u"GSPro's putt physics roll farther than a real-world stimpmeter would predict (often by ~40% on its practice greens). Leave this checked so a putt that would roll 30 ft on your physical mat also rolls about 30 ft in GSPro. Uncheck to send raw measured launch speed and let GSPro's stimp dictate the roll.", None))
+#endif // QT_CONFIG(tooltip)
 #if QT_CONFIG(tooltip)
         self.find_video_sources_button.setToolTip(QCoreApplication.translate("PuttingForm", u"Save Changes", None))
 #endif // QT_CONFIG(tooltip)

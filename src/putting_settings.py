@@ -59,7 +59,16 @@ class PuttingSettings(SettingsBase):
                     # exactly "LagKing V3" — the prefix match means future
                     # versions / multiple gates will keep working without
                     # a settings change.
-                    "device_name_prefix": "LagKing"
+                    "device_name_prefix": "LagKing",
+                    # GSPro per-course distance scaling. GSPro's putt
+                    # physics over-rolls vs real-world stimpmeter response
+                    # by a course-dependent factor (some practice greens
+                    # render ~1.45x longer than the configured stimp
+                    # implies). 1.0 = ship raw ball-leaves-putter speed
+                    # unchanged. <1.0 = shrink GSPro's roll. The factor
+                    # applies to distance; we convert to speed via
+                    # v_send = v_launch * scale^(1/1.5).
+                    "gspro_distance_scale": 1.0
                 }
             }
         )
@@ -75,6 +84,15 @@ class PuttingSettings(SettingsBase):
             save = True
         if 'window_not_putting_state' not in self.webcam:
             self.webcam['window_not_putting_state'] = WebcamWindowState.SEND_TO_BACK
+            save = True
+        if not hasattr(self, 'lagking') or self.lagking is None:
+            self.lagking = {}
+            save = True
+        if 'device_name_prefix' not in self.lagking:
+            self.lagking['device_name_prefix'] = 'LagKing'
+            save = True
+        if 'gspro_distance_scale' not in self.lagking:
+            self.lagking['gspro_distance_scale'] = 1.0
             save = True
         if save:
             super().save()

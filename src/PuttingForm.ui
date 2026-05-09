@@ -412,6 +412,28 @@
            </layout>
           </widget>
          </item>
+         <item>
+          <widget class="QGroupBox" name="lagking_group">
+           <property name="title">
+            <string>LagKing Settings</string>
+           </property>
+           <layout class="QVBoxLayout" name="verticalLayout_lagking">
+            <item>
+             <widget class="QCheckBox" name="lagking_match_real_world_check">
+              <property name="text">
+               <string>Match real-world stimp</string>
+              </property>
+              <property name="toolTip">
+               <string>GSPro's putt physics roll farther than a real-world stimpmeter would predict (often by ~40% on its practice greens). Leave this checked so a putt that would roll 30 ft on your physical mat also rolls about 30 ft in GSPro. Uncheck to send raw measured launch speed and let GSPro's stimp dictate the roll.</string>
+              </property>
+              <property name="checked">
+               <bool>true</bool>
+              </property>
+             </widget>
+            </item>
+           </layout>
+          </widget>
+         </item>
         </layout>
        </item>
       </layout>

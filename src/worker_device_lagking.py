@@ -21,7 +21,6 @@
 
 import asyncio
 import logging
-import math
 import struct
 import threading
 from typing import Optional
@@ -37,7 +36,17 @@ from src.worker_base import WorkerBase
 SERVICE_UUID = '4e5f6a7b-8c9d-0e1f-2a3b-4c5d6e7f8091'
 PUTT_CHAR_UUID = '4e5f6a7b-8c9d-0e1f-2a3b-4c5d6e7f8092'
 WAKE_CHAR_UUID = '4e5f6a7b-8c9d-0e1f-2a3b-4c5d6e7f8104'
+LAST_ERROR_CHAR_UUID = '4e5f6a7b-8c9d-0e1f-2a3b-4c5d6e7f8107'
+CLIENT_KIND_CHAR_UUID = '4e5f6a7b-8c9d-0e1f-2a3b-4c5d6e7f8112'
+SOFT_SLEEP_NOW_CHAR_UUID = '4e5f6a7b-8c9d-0e1f-2a3b-4c5d6e7f8113'
 CCCD_UUID = '00002902-0000-1000-8000-00805f9b34fb'
+
+# Firmware client-kind values. Default for any peer is APP (the firmware
+# treats unidentified peers as the companion app and bypasses soft-sleep).
+# We write CONNECTOR on connect so the firmware lets the gate soft-sleep
+# during off-green portions of a GSPro round.
+CLIENT_KIND_APP = 0
+CLIENT_KIND_CONNECTOR = 1
 
 # m/s → mph for BallData / GSPro Open Connect.
 METERS_PER_S_TO_MPH = 2.2369362921
@@ -49,12 +58,65 @@ PUTT_PAYLOAD_MIN = 29
 # Putt-flag bits (mirror PuttResult flags in firmware).
 FLAG_HAS_ANGLE = 0x01
 
-# Empirical GSPro Open Connect putter response from live tests:
-#   7.24 mph -> 5.8 ft, 8.80 mph -> 8.0 ft
-# GSPro is rolling putts at roughly 0.11 ft per mph^2. LagKing firmware
-# already estimates roll distance from measured speed + stimp, so convert
-# that target distance back into the virtual speed GSPro needs.
-GSPRO_PUTT_FT_PER_MPH_SQUARED = 0.11
+ERROR_NAMES = {
+    1: 'Beam timeout',
+    2: 'Physics solve invalid',
+    3: 'Calibration failed',
+    4: 'BLE init failed',
+    5: 'Storage failure',
+}
+
+MISSING_BEAM_BITS = (
+    (0x01, 'F1'),
+    (0x02, 'F2'),
+    (0x04, 'B1'),
+    (0x08, 'B2'),
+)
+
+# Pre-gate roll compensation. The user putts from a fixed setup distance
+# behind the gate (firmware: SETUP_DISTANCE_FT = 2.0 ft). The gate measures
+# the ball's speed AS IT CROSSES the gate, by which point the ball has
+# already lost some energy to friction over those 2 ft on the user's
+# putting surface. To send GSPro a faithful "ball-leaves-putter" speed,
+# we add that 2 ft of deceleration back:
+#
+#   v_launch² = v_gate² + 2 × a(stimp) × setup_ft
+#
+# where a(stimp) is the friction deceleration of the user's surface,
+# derived from the stimpmeter relation. A stimpmeter ramp imparts a
+# fixed launch speed (~1.83 m/s = 4.1 mph), and the ball rolls `stimp_ft`
+# feet on that surface. v² = 2·a·d ⇒ a = v_stimp² / (2·stimp_m).
+#
+# Once the launch speed reaches GSPro, GSPro applies its own deceleration
+# on its own virtual green at whatever stimp GSPro is set to. We don't
+# touch that — it's GSPro's job. This mirrors the firmware's split
+# between "putting surface stimp" (user's 2 ft of approach) and "target
+# stimp" (the simulated rollout green).
+SETUP_DISTANCE_FT = 2.0
+FEET_TO_M = 0.3048
+STIMP_REF_SPEED_MPS = 1.83  # ball-leaves-stimpmeter-ramp speed in m/s
+MPS_TO_MPH = 2.2369362921
+
+
+def _stimp_decel_mps2(stimp_ft: float) -> float:
+    """Friction deceleration on a surface with the given stimpmeter
+    reading (in feet of roll). Higher stimp = lower deceleration."""
+    if stimp_ft <= 0.01:
+        return 0.0
+    stimp_m = stimp_ft * FEET_TO_M
+    return (STIMP_REF_SPEED_MPS * STIMP_REF_SPEED_MPS) / (2.0 * stimp_m)
+
+
+def _back_compensate_speed_mph(v_gate_mps: float, surface_stimp_ft: float) -> float:
+    """Add SETUP_DISTANCE_FT of deceleration back to a gate-measured
+    speed to recover the ball-leaves-putter launch speed. Returns mph."""
+    decel = _stimp_decel_mps2(surface_stimp_ft)
+    setup_m = SETUP_DISTANCE_FT * FEET_TO_M
+    v_launch_sq = v_gate_mps * v_gate_mps + 2.0 * decel * setup_m
+    if v_launch_sq <= 0.0:
+        return 0.0
+    return (v_launch_sq ** 0.5) * MPS_TO_MPH
+
 
 # Wake heartbeat: every 30 s while club == 'PT'. Firmware soft-sleep on
 # battery is 1 min idle (5x on USB); 30 s is comfortable margin.
@@ -88,9 +150,10 @@ class WorkerDeviceLagKing(WorkerBase):
     connected = Signal(str)
     disconnected = Signal(str)
 
-    def __init__(self):
+    def __init__(self, putting_settings=None):
         super().__init__()
         self.name = 'WorkerDeviceLagKing'
+        self._putting_settings = putting_settings
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop_thread: Optional[threading.Thread] = None
         self._stop_event: Optional[asyncio.Event] = None
@@ -182,8 +245,26 @@ class WorkerDeviceLagKing(WorkerBase):
                 # succeed on the second.
                 if not await self._subscribe_with_retry(client):
                     return
+                await self._subscribe_error_reporting(client)
                 self.status.emit('Subscribed', name)
                 self.connected.emit('Connected')
+                # Identify ourselves to the firmware as the GSPro connector.
+                # Firmware default is "app" — connected app peers bypass the
+                # soft-sleep idle timer. We don't want that: the connector
+                # should let the gate soft-sleep when GSPro is off-green.
+                # The connector keeps the gate awake by pinging WAKE while
+                # the putter is selected (see _run_until_disconnect).
+                try:
+                    await client.write_gatt_char(
+                        CLIENT_KIND_CHAR_UUID,
+                        bytes([CLIENT_KIND_CONNECTOR]),
+                        response=False,
+                    )
+                except Exception as e:
+                    # Older firmware (< 8112 char) won't expose this. Not
+                    # fatal — we just don't get the soft-sleep policy
+                    # bypass. Log and proceed.
+                    logging.debug(f'LagKing client-kind write failed: {e}')
                 # Run heartbeat and wait for disconnect or shutdown.
                 await self._run_until_disconnect(client)
         except BleakError as e:
@@ -282,6 +363,39 @@ class WorkerDeviceLagKing(WorkerBase):
             if client.is_connected and await self._manual_cccd_notify(client, char):
                 return True
         return False
+
+    async def _subscribe_error_reporting(self, client: BleakClient) -> None:
+        char = self._lookup_lagking_char(client, LAST_ERROR_CHAR_UUID)
+        if char is None:
+            logging.debug('LagKing last-error characteristic not exposed')
+            self.status.emit('Firmware error', 'LAST_ERROR characteristic not exposed')
+            return
+
+        try:
+            data = await client.read_gatt_char(char)
+            self._log_firmware_error(data, source='read')
+        except Exception as e:
+            logging.debug(f'LagKing last-error read failed: {e!r}')
+            self.status.emit('Firmware error read failed', repr(e))
+
+        try:
+            await client.start_notify(char, self._on_error_notify)
+            logging.debug(
+                f'LagKing subscribed to firmware errors on handle 0x{char.handle:04X}'
+            )
+        except Exception as e:
+            logging.debug(f'LagKing last-error notify subscribe failed: {e!r}')
+            self.status.emit('Firmware error subscribe failed', repr(e))
+
+    def _lookup_lagking_char(self, client: BleakClient, char_uuid: str):
+        try:
+            services = client.services
+            svc = services.get_service(SERVICE_UUID)
+            if svc is not None:
+                return svc.get_characteristic(char_uuid)
+        except Exception as e:
+            logging.debug(f'LagKing characteristic lookup failed for {char_uuid}: {e}')
+        return None
 
     async def _ensure_services(self, client: BleakClient) -> None:
         get_services = getattr(client, 'get_services', None)
@@ -440,11 +554,12 @@ class WorkerDeviceLagKing(WorkerBase):
         ball.putt_type = PuttType.LAGKING
         ball.good_shot = True
         ball.club = 'PT'
+        # Gate speed is measured 2 ft after address. Add that small friction
+        # loss back so GSPro receives estimated ball-leaves-putter speed, then
+        # let GSPro's native stimp/roll model do the rest.
         measured_speed_mph = round(speed_mps * METERS_PER_S_TO_MPH, 2)
-        gspro_speed_mph = math.sqrt(
-            max(distance_ft, 0.0) / GSPRO_PUTT_FT_PER_MPH_SQUARED
-        )
-        ball.speed = round(gspro_speed_mph, 2)
+        launch_speed_mph = _back_compensate_speed_mph(speed_mps, surface_stimp)
+        ball.speed = round(launch_speed_mph, 2)
         if flags & FLAG_HAS_ANGLE:
             ball.hla = round(angle_deg, 2)
         else:
@@ -454,14 +569,37 @@ class WorkerDeviceLagKing(WorkerBase):
         ball.back_spin = 0.0
         ball.side_spin = 0.0
         detail = (
-            f'measured={measured_speed_mph:.2f} mph '
-            f'gspro_speed={ball.speed:.2f} mph distance={distance_ft:.2f} ft '
-            f'hla={ball.hla:.2f} stimp={surface_stimp:.1f}->{target_stimp:.1f} '
+            f'gate={measured_speed_mph:.2f} mph '
+            f'launch={launch_speed_mph:.2f} mph '
+            f'sent={ball.speed:.2f} mph '
+            f'hla={ball.hla:.2f} surface_stimp={surface_stimp:.1f} '
+            f'firmware_distance={distance_ft:.2f} ft '
             f'target={target_distance_ft:.1f} ft prox={proximity_ft:.2f} ft '
             f'flags=0x{flags:02x}'
         )
         logging.info(f'LagKing putt notification parsed: {detail}')
         self.status.emit('Putt', detail)
+        # GSPro Open Connect v1 has no shot-type / putt flag. The receiving
+        # side decides "this is a putt" purely from the GSPro user's
+        # currently selected club (Player.Club == "PT"). If we forward a
+        # BallData while a non-putter is selected, GSPro feeds it through
+        # the full-flight physics solver and renders nonsense — e.g.
+        # CARRY = 1300+ ft on a 17-ft putt because Speed ≈ 6 mph + VLA = 0
+        # is far outside the solver's input domain.
+        #
+        # Only drop the putt when GSPro has explicitly told us a non-putter
+        # is selected (Code 201 message with Player.Club != "PT"). When we
+        # haven't received any club info yet (empty string at connect) we
+        # let the putt through — GSPro doesn't push 201 messages until the
+        # club changes, so the very first putt of a session would otherwise
+        # always be dropped.
+        if self._current_club and self._current_club != 'PT':
+            self.status.emit(
+                'Putt dropped',
+                f'GSPro club={self._current_club} (need PT) — '
+                f'select the putter in GSPro to forward this shot',
+            )
+            return
         self.shot.emit(ball)
 
     def _on_disconnect_cb(self, _client) -> None:
@@ -470,36 +608,85 @@ class WorkerDeviceLagKing(WorkerBase):
         # _one_session falls through, and the outer loop reconnects.
         self.status.emit('Disconnected', 'link lost')
 
+    def _on_error_notify(self, _char, data: bytearray) -> None:
+        self._log_firmware_error(data, source='notify')
+
+    def _log_firmware_error(self, data: bytearray, source: str) -> None:
+        if len(data) < 4:
+            logging.debug(
+                f'LagKing firmware error {source}: short payload '
+                f'({len(data)} bytes)'
+            )
+            return
+        try:
+            seq, code, context = struct.unpack_from('<HBB', bytes(data), 0)
+        except struct.error as e:
+            logging.debug(f'LagKing firmware error {source}: parse failed: {e}')
+            return
+
+        if seq == 0 and code == 0:
+            logging.debug('LagKing firmware last error: none since boot')
+            return
+
+        name = ERROR_NAMES.get(code, f'Unknown error {code}')
+        context_text = self._describe_firmware_error_context(code, context)
+        detail = (
+            f'E{code} {name}; seq={seq} context=0x{context:02x}'
+            f'{context_text}'
+        )
+        logging.warning(f'LagKing firmware error {source}: {detail}')
+        self.status.emit('Firmware error', detail)
+
+    @staticmethod
+    def _describe_firmware_error_context(code: int, context: int) -> str:
+        if code == 1:
+            missing = [name for bit, name in MISSING_BEAM_BITS if context & bit]
+            if missing:
+                return f' missing_beams={",".join(missing)}'
+            return ' missing_beams=none_or_unknown'
+        if context:
+            return f' raw_context=0x{context:02x}'
+        return ''
+
     # GSPro pushes club-selected events here via DevicePuttingBase.
-    # Update the local cache so the bleak loop's heartbeat decides whether
-    # to ping the gate. If we're transitioning ONTO the green (non-PT →
-    # PT), schedule an immediate wake-write so the gate is alert by the
-    # time the player addresses the ball, instead of waiting up to 30 s
-    # for the next heartbeat tick.
+    # Update the local cache, then signal sleep policy on club transitions:
+    #   non-PT → PT: immediate WAKE so the gate is alert by the time the
+    #     player addresses the ball (rather than waiting up to 30 s for
+    #     the next heartbeat tick).
+    #   PT → non-PT: immediate SOFT_SLEEP_NOW so the gate drops to
+    #     low-power idle the moment GSPro leaves the green, instead of
+    #     waiting for the firmware idle timer.
     def club_selected(self, club: str) -> None:
         super().club_selected(club)
         prev = self._current_club
         self._current_club = club
-        if club == 'PT' and prev != 'PT' and self._client is not None:
-            self._submit_immediate_wake()
+        if self._client is None:
+            return
+        if club == 'PT' and prev != 'PT':
+            self._submit_one_byte_write(WAKE_CHAR_UUID, 'wake')
+        elif prev == 'PT' and club != 'PT':
+            self._submit_one_byte_write(SOFT_SLEEP_NOW_CHAR_UUID, 'soft-sleep-now')
 
-    def _submit_immediate_wake(self) -> None:
+    def _submit_one_byte_write(self, char_uuid: str, label: str) -> None:
+        # Schedule a 1-byte write on the bleak asyncio thread from the Qt
+        # thread. Used by club_selected to push wake / soft-sleep-now
+        # signals without blocking the GSPro click handler.
         if self._loop is None or self._client is None:
             return
 
-        async def _wake():
+        async def _write():
             if self._client is not None and self._client.is_connected:
                 try:
                     await self._client.write_gatt_char(
-                        WAKE_CHAR_UUID, b'\x01', response=False
+                        char_uuid, b'\x01', response=False
                     )
                 except Exception as e:
-                    logging.debug(f'LagKing immediate-wake failed: {e}')
+                    logging.debug(f'LagKing {label} write failed: {e}')
 
         try:
-            asyncio.run_coroutine_threadsafe(_wake(), self._loop)
+            asyncio.run_coroutine_threadsafe(_write(), self._loop)
         except Exception as e:
-            logging.debug(f'LagKing immediate-wake submit failed: {e}')
+            logging.debug(f'LagKing {label} submit failed: {e}')
 
     def shutdown(self) -> None:
         if self._loop is not None and self._stop_event is not None:
