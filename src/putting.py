@@ -75,6 +75,13 @@ class Putting:
         if self.main_window.putting_settings.system == PuttingSystems.NONE:
             color = 'orange'
             self.main_window.putting_server_button.setEnabled(False)
+        elif self.main_window.putting_settings.system == PuttingSystems.LAGKING:
+            # LagKing has a real BLE link to manage; the label color is
+            # owned by DevicePuttingLagKing (red = not connected, yellow =
+            # connecting, green = subscribed). Default to red here so the
+            # user isn't misled while the worker hasn't started yet.
+            color = 'red'
+            self.main_window.putting_server_button.setEnabled(True)
         else:
             color = 'green'
             self.main_window.putting_server_button.setEnabled(True)

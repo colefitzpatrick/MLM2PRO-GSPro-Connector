@@ -42,13 +42,17 @@ class LagKingDevice(BluetoothDeviceBase):
 
     putt_received = Signal(BallData)
 
-    # No heartbeat on the LagKing side — the firmware doesn't require one.
-    # Pick a long interval just to satisfy BluetoothDeviceBase.
-    HEARTBEAT_INTERVAL = 60_000
+    # Heartbeat = wake-keepalive, gated on putter selection. We only need
+    # the gate awake when the player is actually on the green (club == PT).
+    # During full-swing shots the gate can soft-sleep to save battery.
+    # 30 s gives plenty of margin against firmware's 1-min battery / 5-min
+    # USB soft-sleep timer. The "device" heartbeat is unused (no pong).
+    HEARTBEAT_INTERVAL = 30_000
     DEVICE_HEARTBEAT_INTERVAL = 600_000
 
     SERVICE_UUID = QBluetoothUuid(QUuid('{4e5f6a7b-8c9d-0e1f-2a3b-4c5d6e7f8091}'))
     PUTT_CHAR_UUID = QBluetoothUuid(QUuid('{4e5f6a7b-8c9d-0e1f-2a3b-4c5d6e7f8092}'))
+    WAKE_CHAR_UUID = QBluetoothUuid(QUuid('{4e5f6a7b-8c9d-0e1f-2a3b-4c5d6e7f8104}'))
 
     PUTT_NOTIFICATION_SIZE = 29
     SIGNED_PUTT_NOTIFICATION_SIZE = 47
@@ -56,6 +60,11 @@ class LagKingDevice(BluetoothDeviceBase):
 
     def __init__(self, device: QBluetoothDeviceInfo):
         self._services = []
+        # Subscribe to PUTT_CHAR for notifications. We don't list WAKE_CHAR
+        # here because BluetoothDeviceService's characteristic list drives
+        # CCCD subscriptions — the wake characteristic is write-only with
+        # no notify, so it isn't a subscription target. We address it
+        # directly via the service object for the heartbeat write.
         self._primary_service: BluetoothDeviceService = BluetoothDeviceService(
             device,
             LagKingDevice.SERVICE_UUID,
@@ -75,6 +84,38 @@ class LagKingDevice(BluetoothDeviceBase):
             LagKingDevice.HEARTBEAT_INTERVAL,
             LagKingDevice.DEVICE_HEARTBEAT_INTERVAL,
         )
+
+    def _heartbeat(self) -> None:
+        # Wake-keepalive, gated on putter selection. GSPro pushes
+        # club-selected events through the connector → DevicePuttingBase →
+        # club_selected() → BluetoothDeviceBase._current_club. When the
+        # player is on the green, we send a no-op write to the firmware's
+        # WAKE characteristic, which resets the gate's idle timer. When
+        # the player is hitting full shots (any non-PT club), we let the
+        # gate soft-sleep — power savings + the gate isn't needed anyway.
+        if self._current_club != 'PT':
+            return
+        self._send_wake()
+
+    def club_selected(self, club: str) -> None:
+        prev = self._current_club
+        super().club_selected(club)
+        # Approaching-green transition: previous club != PT, new == PT.
+        # Send an immediate wake so the gate is alert by the time the
+        # player addresses the ball, instead of waiting up to 30 s for
+        # the next heartbeat tick.
+        if club == 'PT' and prev != 'PT':
+            self._send_wake()
+
+    def _send_wake(self) -> None:
+        if self._primary_service is None:
+            return
+        try:
+            self._primary_service.write_characteristic(
+                LagKingDevice.WAKE_CHAR_UUID, bytearray([0x01])
+            )
+        except Exception as e:
+            logging.debug(f'LagKing wake write failed: {e}')
 
     def _data_handler(
         self, characteristic: QLowEnergyCharacteristic, data: QByteArray

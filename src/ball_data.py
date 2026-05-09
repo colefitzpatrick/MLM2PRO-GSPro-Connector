@@ -165,18 +165,36 @@ class BallData:
         return keys
 
     def to_gspro(self):
-        payload = {
-            "BallData": {
+        has_lagking_putt = self.putt_type == PuttType.LAGKING
+        if has_lagking_putt:
+            ball_data = {
+                "Speed": self.speed,
+                "HLA": self.hla
+            }
+        else:
+            ball_data = {
                 "Speed": self.speed,
                 "SpinAxis": self.spin_axis,
                 "TotalSpin": self.total_spin,
                 "HLA": self.hla,
                 "VLA": self.vla,
                 "Backspin": self.back_spin,
-                "SideSpin": self.side_spin,
-                "CarryDistance": 0
-            },
-            "ClubData": {
+                "SideSpin": self.side_spin
+            }
+            ball_data["CarryDistance"] = getattr(self, "carry_distance", 0)
+
+        payload = {
+            "BallData": ball_data,
+            "ShotDataOptions": {
+                "ContainsBallData": True,
+                "ContainsClubData": not has_lagking_putt,
+                "LaunchMonitorIsReady": True,
+                "LaunchMonitorBallDetected": True,
+                "IsHeartBeat": False
+            }
+        }
+        if not has_lagking_putt:
+            payload["ClubData"] = {
                 "Speed": self.club_speed,
                 "AngleOfAttack": self.angle_of_attack,
                 "FaceToTarget": self.face_to_target,
@@ -187,15 +205,7 @@ class BallData:
                 "VerticalFaceImpact": 0,
                 "HorizontalFaceImpact": self.face_to_path,
                 "ClosureRate": 0
-            },
-            "ShotDataOptions": {
-                "ContainsBallData": True,
-                "ContainsClubData": True,
-                "LaunchMonitorIsReady": True,
-                "LaunchMonitorBallDetected": True,
-                "IsHeartBeat": False
             }
-        }
         return payload
 
     def from_gspro(self, payload):

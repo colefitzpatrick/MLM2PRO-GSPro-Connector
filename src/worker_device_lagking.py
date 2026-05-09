@@ -1,24 +1,85 @@
-# Worker that owns the LagKing BLE lifecycle (scan → connect → subscribe)
-# and forwards each parsed putt as a `shot` signal that the connector's
-# DevicePuttingBase wires into the GSPro send pipeline.
+# LagKing V3 BLE worker, bleak-based.
 #
-# We don't reuse the launch-monitor-style DevicesForm/SelectDeviceForm
-# pairing flow because LagKing is a putting-only input — selecting it
-# from the Putting Settings dialog should "just work" without dropping
-# the user into a separate device-pair dialog. The worker auto-scans
-# for any peripheral whose advertised name starts with "LagKing" and
-# connects to the first match. The user pre-pairs the gate in Windows
-# Bluetooth settings (same constraint as the MLM2PRO path).
+# Why bleak instead of Qt's QLowEnergyController: Qt6's BLE-on-Windows path
+# silently times out on connectToDevice() against the LagKing peripheral,
+# even when the radio (Intel adapter, current driver) is otherwise healthy.
+# Bleak talks to the WinRT BLE API directly and connects + subscribes
+# end-to-end on the same gate, same machine, same firmware. The MLM2PRO and
+# R10 launch monitor inputs in this connector still use Qt — only the
+# LagKing input is bleak.
+#
+# Threading: bleak is async / asyncio. We spin a dedicated asyncio event
+# loop in a python.threading thread (NOT a QThread, since we don't need
+# Qt's signal machinery on the bleak side). The bleak loop pushes results
+# back to the Qt UI thread by emit()ing the worker's signals — Qt's
+# auto-connection automatically queues them across threads.
+#
+# Sleep policy: gate has a soft-sleep idle timer (~1 min battery / 5 min
+# USB). We keep it awake by writing to the WAKE characteristic on a 30 s
+# heartbeat, but ONLY when the player is on the green (current_club ==
+# 'PT'). Off the green, we let the gate soft-sleep to save battery.
 
+import asyncio
 import logging
+import math
+import struct
+import threading
+from typing import Optional
 
-from PySide6.QtBluetooth import QBluetoothDeviceInfo
+from bleak import BleakClient, BleakScanner
+from bleak.exc import BleakError
 from PySide6.QtCore import Signal
 
-from src.ball_data import BallData
-from src.bluetooth.bluetooth_device_scanner import BluetoothDeviceScanner
-from src.bluetooth.lagking_device import LagKingDevice
+from src.ball_data import BallData, PuttType
 from src.worker_base import WorkerBase
+
+# Firmware UUIDs — must mirror product/v3/firmware/ble_service.cpp.
+SERVICE_UUID = '4e5f6a7b-8c9d-0e1f-2a3b-4c5d6e7f8091'
+PUTT_CHAR_UUID = '4e5f6a7b-8c9d-0e1f-2a3b-4c5d6e7f8092'
+WAKE_CHAR_UUID = '4e5f6a7b-8c9d-0e1f-2a3b-4c5d6e7f8104'
+CCCD_UUID = '00002902-0000-1000-8000-00805f9b34fb'
+
+# m/s → mph for BallData / GSPro Open Connect.
+METERS_PER_S_TO_MPH = 2.2369362921
+
+# 29-byte unsigned-payload size on the wire (firmware also has a 47-byte
+# signed variant; we ignore the trailing anti-cheat fields).
+PUTT_PAYLOAD_MIN = 29
+
+# Putt-flag bits (mirror PuttResult flags in firmware).
+FLAG_HAS_ANGLE = 0x01
+
+# Empirical GSPro Open Connect putter response from live tests:
+#   7.24 mph -> 5.8 ft, 8.80 mph -> 8.0 ft
+# GSPro is rolling putts at roughly 0.11 ft per mph^2. LagKing firmware
+# already estimates roll distance from measured speed + stimp, so convert
+# that target distance back into the virtual speed GSPro needs.
+GSPRO_PUTT_FT_PER_MPH_SQUARED = 0.11
+
+# Wake heartbeat: every 30 s while club == 'PT'. Firmware soft-sleep on
+# battery is 1 min idle (5x on USB); 30 s is comfortable margin.
+WAKE_HEARTBEAT_SECONDS = 30.0
+
+# How long to wait per scan attempt. Bleak filters during the active scan,
+# so this caps how long the user waits for "no gate found" feedback.
+SCAN_TIMEOUT_SECONDS = 60.0
+
+# How long to wait for an individual connect attempt before declaring it
+# failed. The Intel adapter typically connects in 1–2 s; 15 s leaves room
+# for a slow first connect.
+CONNECT_TIMEOUT_SECONDS = 15.0
+
+# Gap between connect retries while the gate is supposedly available.
+RECONNECT_DELAY_SECONDS = 2.0
+
+# WinRT can report the BLE link as connected before the GATT table and CCCD
+# write path are fully settled. This small pause keeps the subscribe path from
+# immediately poking a still-warming link.
+POST_CONNECT_SETTLE_SECONDS = 1.0
+
+# The standalone bleak diagnostic once succeeded after retrying start_notify,
+# so keep the connector aligned with that test instead of giving up early.
+SUBSCRIBE_RETRY_ATTEMPTS = 5
 
 
 class WorkerDeviceLagKing(WorkerBase):
@@ -27,86 +88,431 @@ class WorkerDeviceLagKing(WorkerBase):
     connected = Signal(str)
     disconnected = Signal(str)
 
-    DEVICE_NAME_PREFIXES = ['LagKing']
-
     def __init__(self):
         super().__init__()
         self.name = 'WorkerDeviceLagKing'
-        self._scanner: BluetoothDeviceScanner | None = None
-        self._device: LagKingDevice | None = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._loop_thread: Optional[threading.Thread] = None
+        self._stop_event: Optional[asyncio.Event] = None
+        self._client: Optional[BleakClient] = None
+        # Updated on the bleak thread; read on the Qt thread. Set/get of a
+        # python str is atomic so a lock isn't necessary.
+        self._current_club: str = ''
 
     def run(self) -> None:
+        # Called by WorkerBase / QThread. Spin our own asyncio loop in a
+        # background thread; this method returns immediately so the worker
+        # thread isn't blocked.
         self.started.emit()
-        logging.debug(f'{self.name} starting — scanning for LagKing gate')
-        self._start_scan()
-
-    def _start_scan(self) -> None:
-        if self._scanner is not None:
-            self._scanner.deleteLater()
-        self._scanner = BluetoothDeviceScanner(self.DEVICE_NAME_PREFIXES)
-        self._scanner.device_found.connect(self._on_device_found)
-        self._scanner.device_not_found.connect(self._on_device_not_found)
-        self._scanner.error.connect(self._on_scanner_error)
-        self._scanner.status_update.connect(
-            lambda msg: self.status.emit('Scanning', msg)
+        self._loop = asyncio.new_event_loop()
+        self._loop_thread = threading.Thread(
+            target=self._loop_runner, name='lagking-bleak', daemon=True
         )
-        self._scanner.scan()
+        self._loop_thread.start()
 
-    def _on_device_found(self, device: QBluetoothDeviceInfo) -> None:
-        logging.debug(f'LagKing gate found: {device.name()}')
-        self._device = LagKingDevice(device)
-        self._device.shot.connect(self.shot.emit)
-        self._device.connected.connect(lambda msg: self.connected.emit(msg))
-        self._device.disconnected.connect(self._on_device_disconnected)
-        self._device.error.connect(self._on_device_error)
-        self._device.status_update.connect(
-            lambda action, name: self.status.emit(action, name)
+    def _loop_runner(self) -> None:
+        assert self._loop is not None
+        asyncio.set_event_loop(self._loop)
+        self._stop_event = asyncio.Event()
+        try:
+            self._loop.run_until_complete(self._main())
+        finally:
+            self._loop.close()
+
+    async def _main(self) -> None:
+        logging.debug('LagKing bleak worker starting')
+        # Outer loop: scan-connect-subscribe-run until we're told to stop
+        # (shutdown drops _stop_event). Each iteration is one full lifecycle.
+        while self._stop_event is not None and not self._stop_event.is_set():
+            try:
+                await self._one_session()
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logging.debug(f'LagKing session error: {e!r}')
+                self.status.emit('Session error', repr(e))
+            # Brief pause before re-scanning to avoid hot-spinning on a
+            # peripheral that's offline.
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=RECONNECT_DELAY_SECONDS
+                )
+            except asyncio.TimeoutError:
+                pass
+        logging.debug('LagKing bleak worker stopped')
+
+    async def _one_session(self) -> None:
+        self.status.emit('Scanning', 'looking for LagKing gate')
+        device = await self._find_gate()
+        if device is None:
+            msg = (
+                'No LagKing gate found. Check: gate powered on (RGB red/green), '
+                'phone app disconnected, plenty of battery.'
+            )
+            logging.debug(msg)
+            self.status.emit('Not found', msg)
+            return
+        name = device.name or 'LagKing'
+        self.status.emit('Found', f'{name} @ {device.address}')
+
+        # On Windows, broad GATT discovery and the pairing path are both
+        # intermittent against this peripheral. The most stable path is: no
+        # Windows pairing dance, ask WinRT for only the LagKing service, then
+        # subscribe.
+        try:
+            async with BleakClient(
+                device,
+                timeout=CONNECT_TIMEOUT_SECONDS,
+                pair=False,
+                services=[SERVICE_UUID],
+                disconnected_callback=self._on_disconnect_cb,
+            ) as client:
+                self._client = client
+                self.status.emit('Connecting', name)
+                if not client.is_connected:
+                    self.status.emit('Connect failed', 'is_connected=False')
+                    return
+                self.status.emit(
+                    'Settling',
+                    f'waiting {POST_CONNECT_SETTLE_SECONDS:.1f}s before GATT ops',
+                )
+                await asyncio.sleep(POST_CONNECT_SETTLE_SECONDS)
+                # Subscribe with retry — bleak has been seen to fail the
+                # first start_notify on Windows with 'Unreachable', then
+                # succeed on the second.
+                if not await self._subscribe_with_retry(client):
+                    return
+                self.status.emit('Subscribed', name)
+                self.connected.emit('Connected')
+                # Run heartbeat and wait for disconnect or shutdown.
+                await self._run_until_disconnect(client)
+        except BleakError as e:
+            logging.debug(f'LagKing BleakError: {e!r}')
+            self.status.emit('BLE error', str(e))
+        except asyncio.TimeoutError:
+            self.status.emit('Connect timeout', name)
+        finally:
+            self._client = None
+            # Mirror an actual disconnect signal so any UI listeners reset
+            # their state and the connector knows to stop showing 'Running'
+            # as 'Connected'.
+            self.disconnected.emit('Disconnected')
+
+    @staticmethod
+    def _is_gate(device, adv) -> bool:
+        # Match by service UUID (always present in primary advertising
+        # packet), fall back to local name (lives in scan response, which
+        # Windows occasionally drops from the device cache).
+        uuids = [u.lower() for u in (adv.service_uuids or [])]
+        if SERVICE_UUID.lower() in uuids:
+            return True
+        return bool(device.name and device.name.startswith('LagKing'))
+
+    async def _find_gate(self):
+        # BleakScanner.find_device_by_filter has been flaky on this WinRT
+        # stack: a normal detection callback sees LagKing advertisements while
+        # the helper still times out. Keep the scan broad and pick the gate
+        # ourselves from the rolling callback cache.
+        seen = {}
+
+        def on_detect(device, adv):
+            seen[device.address] = (device, adv)
+
+        async with BleakScanner(detection_callback=on_detect) as _:
+            deadline = asyncio.get_running_loop().time() + SCAN_TIMEOUT_SECONDS
+            while asyncio.get_running_loop().time() < deadline:
+                for device, adv in list(seen.values()):
+                    if self._is_gate(device, adv):
+                        return device
+                await asyncio.sleep(0.1)
+        return None
+
+    async def _subscribe_with_retry(self, client: BleakClient) -> bool:
+        # Force a fresh services / characteristics discovery before
+        # subscribing. Bleak's WinRT backend caches the GATT table
+        # across runs, and a stale cache can return "characteristic not
+        # found" even though the gate exposes it (the cache is keyed by
+        # the peripheral's MAC and survives restarts of the connector).
+        try:
+            await self._ensure_services(client)
+        except Exception as e:
+            logging.debug(f'LagKing service discovery failed: {e}')
+
+        self._log_gatt_table(client)
+
+        # Look up the characteristic explicitly so we can fall back to
+        # service-then-characteristic discovery if the top-level UUID
+        # lookup misses.
+        char = None
+        try:
+            services = client.services
+            svc = services.get_service(SERVICE_UUID)
+            if svc is not None:
+                char = svc.get_characteristic(PUTT_CHAR_UUID)
+        except Exception as e:
+            logging.debug(f'LagKing service lookup failed: {e}')
+
+        if char is None:
+            self.status.emit(
+                'Subscribe failed',
+                'putt characteristic not exposed (service discovery miss)',
+            )
+            return False
+
+        last_err: Optional[Exception] = None
+        for attempt in range(1, SUBSCRIBE_RETRY_ATTEMPTS + 1):
+            try:
+                # Pass the characteristic object (not UUID string) so bleak
+                # uses the discovered handle directly.
+                await client.start_notify(char, self._on_notify)
+                last_err = None
+                return True
+            except Exception as e:
+                last_err = e
+                self.status.emit(
+                    'Subscribe retry',
+                    f'attempt {attempt} failed: {e!r}',
+                )
+                # If the link is gone there's nothing to retry.
+                if not client.is_connected:
+                    break
+                await asyncio.sleep(0.5)
+        if last_err is not None:
+            self.status.emit('Subscribe failed', repr(last_err))
+            if client.is_connected and await self._manual_cccd_notify(client, char):
+                return True
+        return False
+
+    async def _ensure_services(self, client: BleakClient) -> None:
+        get_services = getattr(client, 'get_services', None)
+        if get_services is not None:
+            await get_services()
+            return
+
+        try:
+            client.services
+            return
+        except Exception:
+            pass
+
+        backend = getattr(client, '_backend', None)
+        backend_get_services = getattr(backend, '_get_services', None)
+        if backend is None or backend_get_services is None:
+            raise BleakError('Service discovery unavailable')
+        backend.services = await backend_get_services()
+
+    def _log_gatt_table(self, client: BleakClient) -> None:
+        try:
+            services = client.services
+        except Exception as e:
+            logging.debug(f'LagKing GATT table unavailable: {e}')
+            self.status.emit('GATT', f'table unavailable: {e!r}')
+            return
+
+        lines = []
+        lagking_service_found = False
+        for service in services:
+            if service.uuid.lower() == SERVICE_UUID.lower():
+                lagking_service_found = True
+            lines.append(f'service {service.uuid} handle=0x{service.handle:04X}')
+            for char in service.characteristics:
+                props = ','.join(char.properties)
+                lines.append(
+                    f'  char {char.uuid} handle=0x{char.handle:04X} props={props}'
+                )
+                for desc in char.descriptors:
+                    lines.append(
+                        f'    desc {desc.uuid} handle=0x{desc.handle:04X}'
+                    )
+
+        logging.debug('LagKing GATT table:\n' + '\n'.join(lines))
+        self.status.emit(
+            'GATT',
+            f'{len(lines)} entries; LagKing service found={lagking_service_found}',
         )
-        self._device.connect_device()
 
-    def _on_device_not_found(self) -> None:
-        msg = 'No LagKing gate found in range. Make sure the gate is on and paired in Windows Bluetooth settings.'
-        logging.debug(msg)
-        self.error.emit((Exception(msg),))
+    async def _read_probe(self, client: BleakClient, char) -> bool:
+        try:
+            data = await client.read_gatt_char(char)
+            self.status.emit(
+                'Read probe',
+                f'ok: {len(data)} bytes from handle 0x{char.handle:04X}',
+            )
+            return True
+        except Exception as e:
+            self.status.emit(
+                'Read probe failed',
+                f'{e!r} (connected={client.is_connected})',
+            )
+            logging.debug(f'LagKing read probe failed: {e!r}')
+            return client.is_connected
 
-    def _on_device_disconnected(self, msg: str) -> None:
-        logging.debug(f'LagKing disconnected: {msg}')
-        self.disconnected.emit(msg)
-        # Auto-rescan so the connector recovers when the user power-cycles
-        # the gate or steps out of range and back.
-        if self.is_running():
-            self._start_scan()
+    async def _manual_cccd_notify(self, client: BleakClient, char) -> bool:
+        # Diagnostic / fallback path for bleak-on-Windows. Bleak 3 blocks
+        # public CCCD writes, so use the WinRT backend directly after adding
+        # the same value_changed handler start_notify would normally install.
+        cccd = char.get_descriptor(CCCD_UUID)
+        if cccd is None:
+            self.status.emit('Manual CCCD', '0x2902 descriptor not discovered')
+            return False
 
-    def _on_device_error(self, msg: str) -> None:
-        logging.debug(f'LagKing device error: {msg}')
-        self.error.emit((Exception(msg),))
+        backend = getattr(client, '_backend', None)
+        callbacks = getattr(backend, '_notification_callbacks', None)
+        if backend is None or callbacks is None or not hasattr(char.obj, 'add_value_changed'):
+            self.status.emit('Manual CCCD', 'WinRT backend hook unavailable')
+            return False
 
-    def _on_scanner_error(self, msg: str) -> None:
-        logging.debug(f'LagKing scanner error: {msg}')
-        self.error.emit((Exception(str(msg)),))
+        loop = asyncio.get_running_loop()
 
-    def shutdown(self) -> None:
-        if self._device is not None:
+        def handle_value_changed(_sender, args) -> None:
+            value = bytearray(args.characteristic_value)
+            loop.call_soon_threadsafe(self._on_notify, char, value)
+
+        event_handler_token = char.obj.add_value_changed(handle_value_changed)
+        callbacks[char.handle] = event_handler_token
+        try:
+            await backend.write_gatt_descriptor(cccd, b'\x01\x00')
+            self.status.emit(
+                'Manual CCCD',
+                f'enabled notifications via descriptor 0x{cccd.handle:04X}',
+            )
+            return True
+        except Exception as e:
+            callbacks.pop(char.handle, None)
             try:
-                self._device.disconnect_device()
-                self._device.shutdown()
-            except Exception as e:
-                logging.debug(f'LagKing shutdown error: {e}')
-            self._device = None
-        if self._scanner is not None:
-            try:
-                self._scanner.stop_scanning()
-            except Exception as e:
-                logging.debug(f'LagKing scanner stop error: {e}')
-            self._scanner = None
-        super().shutdown()
+                char.obj.remove_value_changed(event_handler_token)
+            except Exception:
+                pass
+            self.status.emit(
+                'Manual CCCD failed',
+                f'{e!r} (connected={client.is_connected})',
+            )
+            logging.debug(f'LagKing manual CCCD write failed: {e!r}')
+            return False
 
-    # The connector's putting flow signals club selection so launch
-    # monitors can disarm during full swings. LagKing is putt-only —
-    # nothing to do here, but the base WorkerBase contract expects the
-    # method to exist.
+    async def _run_until_disconnect(self, client: BleakClient) -> None:
+        # Tick the wake heartbeat while connected, until we lose the link
+        # or are asked to stop.
+        while client.is_connected and (
+            self._stop_event is None or not self._stop_event.is_set()
+        ):
+            if self._current_club == 'PT':
+                try:
+                    # response=False = write-without-response; matches the
+                    # firmware WAKE characteristic which is plain WRITE.
+                    await client.write_gatt_char(
+                        WAKE_CHAR_UUID, b'\x01', response=False
+                    )
+                except Exception as e:
+                    logging.debug(f'LagKing wake write failed: {e}')
+            try:
+                await asyncio.wait_for(
+                    self._stop_event.wait()
+                    if self._stop_event
+                    else asyncio.sleep(WAKE_HEARTBEAT_SECONDS),
+                    timeout=WAKE_HEARTBEAT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                pass
+
+    def _on_notify(self, _char, data: bytearray) -> None:
+        # Runs on the bleak / WinRT callback thread. Parse, then emit a
+        # Qt signal — Qt queues it for the UI thread automatically.
+        if len(data) < PUTT_PAYLOAD_MIN:
+            logging.debug(f'LagKing short notification: {len(data)} bytes')
+            return
+        try:
+            (
+                speed_mps,
+                distance_ft,
+                angle_deg,
+                proximity_ft,
+                surface_stimp,
+                target_stimp,
+                target_distance_ft,
+            ) = struct.unpack_from('<7f', bytes(data), 0)
+            flags = data[28]
+        except struct.error as e:
+            logging.debug(f'LagKing parse error: {e}')
+            return
+
+        ball = BallData()
+        ball.putt_type = PuttType.LAGKING
+        ball.good_shot = True
+        ball.club = 'PT'
+        measured_speed_mph = round(speed_mps * METERS_PER_S_TO_MPH, 2)
+        gspro_speed_mph = math.sqrt(
+            max(distance_ft, 0.0) / GSPRO_PUTT_FT_PER_MPH_SQUARED
+        )
+        ball.speed = round(gspro_speed_mph, 2)
+        if flags & FLAG_HAS_ANGLE:
+            ball.hla = round(angle_deg, 2)
+        else:
+            ball.hla = 0.0
+        ball.total_spin = 0.0
+        ball.spin_axis = 0.0
+        ball.back_spin = 0.0
+        ball.side_spin = 0.0
+        detail = (
+            f'measured={measured_speed_mph:.2f} mph '
+            f'gspro_speed={ball.speed:.2f} mph distance={distance_ft:.2f} ft '
+            f'hla={ball.hla:.2f} stimp={surface_stimp:.1f}->{target_stimp:.1f} '
+            f'target={target_distance_ft:.1f} ft prox={proximity_ft:.2f} ft '
+            f'flags=0x{flags:02x}'
+        )
+        logging.info(f'LagKing putt notification parsed: {detail}')
+        self.status.emit('Putt', detail)
+        self.shot.emit(ball)
+
+    def _on_disconnect_cb(self, _client) -> None:
+        # bleak callback when the link drops. We don't need to do much
+        # here — the `async with BleakClient(...)` context manager raises,
+        # _one_session falls through, and the outer loop reconnects.
+        self.status.emit('Disconnected', 'link lost')
+
+    # GSPro pushes club-selected events here via DevicePuttingBase.
+    # Update the local cache so the bleak loop's heartbeat decides whether
+    # to ping the gate. If we're transitioning ONTO the green (non-PT →
+    # PT), schedule an immediate wake-write so the gate is alert by the
+    # time the player addresses the ball, instead of waiting up to 30 s
+    # for the next heartbeat tick.
     def club_selected(self, club: str) -> None:
         super().club_selected(club)
+        prev = self._current_club
+        self._current_club = club
+        if club == 'PT' and prev != 'PT' and self._client is not None:
+            self._submit_immediate_wake()
+
+    def _submit_immediate_wake(self) -> None:
+        if self._loop is None or self._client is None:
+            return
+
+        async def _wake():
+            if self._client is not None and self._client.is_connected:
+                try:
+                    await self._client.write_gatt_char(
+                        WAKE_CHAR_UUID, b'\x01', response=False
+                    )
+                except Exception as e:
+                    logging.debug(f'LagKing immediate-wake failed: {e}')
+
+        try:
+            asyncio.run_coroutine_threadsafe(_wake(), self._loop)
+        except Exception as e:
+            logging.debug(f'LagKing immediate-wake submit failed: {e}')
+
+    def shutdown(self) -> None:
+        if self._loop is not None and self._stop_event is not None:
+            try:
+                self._loop.call_soon_threadsafe(self._stop_event.set)
+            except Exception as e:
+                logging.debug(f'LagKing shutdown signal failed: {e}')
+        if self._loop_thread is not None:
+            self._loop_thread.join(timeout=10)
+            self._loop_thread = None
+        self._loop = None
+        self._stop_event = None
+        super().shutdown()
 
     def send_error(self, error) -> None:
         self.error.emit((error,))
